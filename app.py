@@ -51,13 +51,19 @@ def _pick(formats):
     """Choose the progressive video format and the audio-only format from ONE
     extraction. Facebook's progressive "hd"/"sd" files are H.264 (what iPhone
     Photos accepts) but are often served silent to datacenter IPs; the DASH
-    audio track from the same extraction carries the sound."""
+    audio track from the same extraction carries the sound. Returns
+    (video, audio, alt_video): alt_video is the other progressive format,
+    a last-resort candidate that may still carry its audio baked in."""
     video = None
+    alt_video = None
     for wanted in ("hd", "sd"):
-        video = next((f for f in formats
-                      if f.get("format_id") == wanted and f.get("url")), None)
-        if video:
-            break
+        fmt = next((f for f in formats
+                    if f.get("format_id") == wanted and f.get("url")), None)
+        if fmt is not None:
+            if video is None:
+                video = fmt
+            else:
+                alt_video = fmt
     if video is None:
         has_video = [f for f in formats
                      if f.get("url") and f.get("vcodec") not in (None, "none")]
@@ -74,7 +80,7 @@ def _pick(formats):
     if audio_only:
         audio = max(audio_only, key=lambda f: (f.get("ext") == "m4a",
                                                f.get("abr") or f.get("tbr") or 0))
-    return video, audio
+    return video, audio, alt_video
 
 
 def _download_url(url: str, headers, dest: str):
@@ -120,7 +126,7 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     # back with a reduced format list (no audio formats at all), which is why
     # fetching the audio in a separate yt-dlp download failed on Render.
     info = _extract(url, cookiefile)
-    vfmt, afmt = _pick(info.get("formats") or [])
+    vfmt, afmt, altfmt = _pick(info.get("formats") or [])
     print(f"[downloader] reel {reel_id}: video={vfmt and vfmt.get('format_id')} "
           f"audio={afmt and afmt.get('format_id')}", flush=True)
     if vfmt is None:
@@ -140,7 +146,7 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
                 info = _extract(url, cookiefile)
             except Exception:
                 continue
-            _, afmt = _pick(info.get("formats") or [])
+            _, afmt, _ = _pick(info.get("formats") or [])
             print(f"[downloader] reel {reel_id}: retry {attempt + 1} "
                   f"audio={afmt and afmt.get('format_id')}", flush=True)
             if afmt is not None:
@@ -154,6 +160,19 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
 
     needs_video_encode = vcodec != "h264"  # iPhone Photos wants H.264
     if audio is None and not needs_video_encode:
+        if not has_audio and altfmt is not None:
+            # Last resort: the other progressive file may carry its audio.
+            alt_path = _download_url(
+                altfmt["url"], headers,
+                os.path.join(tmp, f"video-alt.{altfmt.get('ext') or 'mp4'}"))
+            alt_vcodec, alt_has_audio = _streams(alt_path)
+            print(f"[downloader] reel {reel_id}: alt video="
+                  f"{altfmt.get('format_id')} has_audio={alt_has_audio}",
+                  flush=True)
+            if alt_has_audio:
+                if alt_vcodec == "h264":
+                    return alt_path
+                return _remux(alt_path, None, tmp, True)
         return video
     return _remux(video, audio, tmp, needs_video_encode)
 
