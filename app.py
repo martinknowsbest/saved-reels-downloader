@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 
 import yt_dlp
@@ -97,8 +98,7 @@ def _remux(video: str, audio: str | None, tmp: str, needs_video_encode: bool):
     return final
 
 
-def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
-    url = f"https://www.facebook.com/reel/{reel_id}"
+def _extract(url: str, cookiefile: str | None):
     opts = {
         "noplaylist": True,
         "quiet": True,
@@ -107,13 +107,19 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     }
     if cookiefile:
         opts["cookiefile"] = cookiefile
-    # ONE extraction only: a second extraction from a datacenter IP can come
-    # back with a reduced format list (no audio formats at all), which is why
-    # fetching the audio in a separate yt-dlp call failed on Render.
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if info.get("entries"):
         info = info["entries"][0]
+    return info
+
+
+def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
+    url = f"https://www.facebook.com/reel/{reel_id}"
+    # ONE extraction first: a second extraction from a datacenter IP can come
+    # back with a reduced format list (no audio formats at all), which is why
+    # fetching the audio in a separate yt-dlp download failed on Render.
+    info = _extract(url, cookiefile)
     vfmt, afmt = _pick(info.get("formats") or [])
     print(f"[downloader] reel {reel_id}: video={vfmt and vfmt.get('format_id')} "
           f"audio={afmt and afmt.get('format_id')}", flush=True)
@@ -123,6 +129,23 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     video = _download_url(vfmt["url"], headers,
                           os.path.join(tmp, f"video.{vfmt.get('ext') or 'mp4'}"))
     vcodec, has_audio = _streams(video)
+
+    # Facebook's answer varies from request to request: if the video came
+    # down silent and this extraction offered no audio track, ask again
+    # (bounded) before giving up on the sound.
+    if not has_audio and afmt is None:
+        for attempt in range(2):
+            time.sleep(2)
+            try:
+                info = _extract(url, cookiefile)
+            except Exception:
+                continue
+            _, afmt = _pick(info.get("formats") or [])
+            print(f"[downloader] reel {reel_id}: retry {attempt + 1} "
+                  f"audio={afmt and afmt.get('format_id')}", flush=True)
+            if afmt is not None:
+                headers = info.get("http_headers") or headers
+                break
 
     audio = None
     if not has_audio and afmt is not None:
