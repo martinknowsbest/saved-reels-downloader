@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Query
@@ -16,10 +17,6 @@ ORIGINS = [o.strip() for o in os.environ.get(
     "ALLOWED_ORIGINS",
     "https://saved-reels-studio-mk26.web.app,https://saved-reels-studio-mk26.firebaseapp.com",
 ).split(",") if o.strip()]
-
-# Facebook's progressive "hd"/"sd" files are H.264 + AAC (what iPhone Photos
-# accepts); the DASH streams are often AV1/VP9 or video-only.
-FORMAT = "hd/sd/b[ext=mp4][acodec!=none]/bv*[ext=mp4]+ba[ext=m4a]/b"
 
 app = FastAPI()
 app.add_middleware(
@@ -49,48 +46,44 @@ def _streams(path: str):
     return vcodec, has_audio
 
 
-def _ydl(url: str, tmp: str, fmt: str, name: str, cookiefile: str | None):
-    opts = {
-        "outtmpl": os.path.join(tmp, f"{name}.%(ext)s"),
-        "format": fmt,
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
-        "noprogress": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-    }
-    if cookiefile:
-        opts["cookiefile"] = cookiefile
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
-    files = [f for f in os.listdir(tmp) if f.startswith(name + ".")]
-    if not files:
-        raise RuntimeError("Nothing was downloaded.")
-    return os.path.join(tmp, files[0])
-
-
-def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
-    url = f"https://www.facebook.com/reel/{reel_id}"
-    video = _ydl(url, tmp, FORMAT, "video", cookiefile)
-    vcodec, has_audio = _streams(video)
-    print(f"[diag] streams: vcodec={vcodec} has_audio={has_audio}", flush=True)
-
-    # Facebook sometimes serves a silent "hd" file to datacenter IPs:
-    # fetch the audio track separately and add it.
+def _pick(formats):
+    """Choose the progressive video format and the audio-only format from ONE
+    extraction. Facebook's progressive "hd"/"sd" files are H.264 (what iPhone
+    Photos accepts) but are often served silent to datacenter IPs; the DASH
+    audio track from the same extraction carries the sound."""
+    video = None
+    for wanted in ("hd", "sd"):
+        video = next((f for f in formats
+                      if f.get("format_id") == wanted and f.get("url")), None)
+        if video:
+            break
+    if video is None:
+        has_video = [f for f in formats
+                     if f.get("url") and f.get("vcodec") not in (None, "none")]
+        progressive = [f for f in has_video
+                       if f.get("acodec") not in (None, "none")]
+        pool = progressive or has_video
+        if pool:
+            video = max(pool, key=lambda f: (f.get("height") or 0,
+                                             f.get("tbr") or 0))
     audio = None
-    if not has_audio:
-        try:
-            audio = _ydl(url, tmp, "ba[ext=m4a]/ba", "audio", cookiefile)
-            print(f"[diag] audio fetched: {audio}", flush=True)
-        except Exception as exc:
-            print(f"[diag] audio fetch failed: {exc!r}", flush=True)
-            audio = None  # the reel may really have no sound
+    audio_only = [f for f in formats
+                  if f.get("url") and f.get("vcodec") in (None, "none")
+                  and f.get("acodec") not in (None, "none")]
+    if audio_only:
+        audio = max(audio_only, key=lambda f: (f.get("ext") == "m4a",
+                                               f.get("abr") or f.get("tbr") or 0))
+    return video, audio
 
-    needs_video_encode = vcodec != "h264"  # iPhone Photos wants H.264
-    if audio is None and not needs_video_encode:
-        return video
 
+def _download_url(url: str, headers, dest: str):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    return dest
+
+
+def _remux(video: str, audio: str | None, tmp: str, needs_video_encode: bool):
     final = os.path.join(tmp, "final.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", video]
     if audio:
@@ -102,6 +95,44 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", final]
     subprocess.run(cmd, check=True, capture_output=True, timeout=240)
     return final
+
+
+def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
+    url = f"https://www.facebook.com/reel/{reel_id}"
+    opts = {
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+    }
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    # ONE extraction only: a second extraction from a datacenter IP can come
+    # back with a reduced format list (no audio formats at all), which is why
+    # fetching the audio in a separate yt-dlp call failed on Render.
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("entries"):
+        info = info["entries"][0]
+    vfmt, afmt = _pick(info.get("formats") or [])
+    print(f"[downloader] reel {reel_id}: video={vfmt and vfmt.get('format_id')} "
+          f"audio={afmt and afmt.get('format_id')}", flush=True)
+    if vfmt is None:
+        raise RuntimeError("No video format was offered.")
+    headers = info.get("http_headers") or {}
+    video = _download_url(vfmt["url"], headers,
+                          os.path.join(tmp, f"video.{vfmt.get('ext') or 'mp4'}"))
+    vcodec, has_audio = _streams(video)
+
+    audio = None
+    if not has_audio and afmt is not None:
+        audio = _download_url(afmt["url"], headers,
+                              os.path.join(tmp, f"audio.{afmt.get('ext') or 'm4a'}"))
+
+    needs_video_encode = vcodec != "h264"  # iPhone Photos wants H.264
+    if audio is None and not needs_video_encode:
+        return video
+    return _remux(video, audio, tmp, needs_video_encode)
 
 
 @app.get("/download")
