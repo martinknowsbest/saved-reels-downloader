@@ -74,6 +74,7 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     url = f"https://www.facebook.com/reel/{reel_id}"
     video = _ydl(url, tmp, FORMAT, "video", cookiefile)
     vcodec, has_audio = _streams(video)
+    print(f"[diag] streams: vcodec={vcodec} has_audio={has_audio}", flush=True)
 
     # Facebook sometimes serves a silent "hd" file to datacenter IPs:
     # fetch the audio track separately and add it.
@@ -81,7 +82,9 @@ def _fetch(reel_id: str, tmp: str, cookiefile: str | None):
     if not has_audio:
         try:
             audio = _ydl(url, tmp, "ba[ext=m4a]/ba", "audio", cookiefile)
-        except Exception:
+            print(f"[diag] audio fetched: {audio}", flush=True)
+        except Exception as exc:
+            print(f"[diag] audio fetch failed: {exc!r}", flush=True)
             audio = None  # the reel may really have no sound
 
     needs_video_encode = vcodec != "h264"  # iPhone Photos wants H.264
