@@ -16,11 +16,7 @@ ORIGINS = [o.strip() for o in os.environ.get(
     "https://saved-reels-studio-mk26.web.app,https://saved-reels-studio-mk26.firebaseapp.com",
 ).split(",") if o.strip()]
 
-FORMAT = (
-    "b[ext=mp4][vcodec^=avc1][acodec!=none]"
-    "/bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]"
-    "/b[ext=mp4][acodec!=none]/bv*+ba/b"
-)
+FORMAT = "hd/sd/b[ext=mp4][acodec!=none]/bv*[ext=mp4]+ba[ext=m4a]/b"
 
 app = FastAPI()
 app.add_middleware(
